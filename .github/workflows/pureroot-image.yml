@@ -1,0 +1,73 @@
+# Builds this fork's image to ghcr.io/davidgibbons/donetick for the pureroot
+# homelab. Upstream's own release pushes to Docker Hub, which this fork can't.
+name: Pureroot image
+
+on:
+  push:
+    branches: [pureroot]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  # The frontend lives in its own repo with its own version numbers. This is
+  # its develop branch at "Release 1.2.76", the build upstream shipped with
+  # v0.1.89. Bump it alongside upstream releases.
+  FRONTEND_REF: 4b5d4cdb7c7c61098c04f66550779c9a92bb1747
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+          fetch-tags: true
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: donetick/frontend
+          ref: ${{ env.FRONTEND_REF }}
+          path: frontend-code
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "23"
+
+      # The frontend is embedded in the binary from ./frontend/dist.
+      - name: Build frontend
+        run: |
+          cd frontend-code
+          npm install
+          npm run build-selfhosted
+          cd ..
+          rm -rf frontend/dist
+          cp -r frontend-code/dist frontend/dist
+
+      # A stable tag shares its commit with the last beta; prefer the stable.
+      - name: Version
+        id: version
+        run: |
+          echo "version=$(git describe --tags --abbrev=7 --exclude '*-*')" >> "$GITHUB_OUTPUT"
+          echo "commit=$(git rev-parse --short HEAD)" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The Dockerfile cross-compiles, so arm64 needs no QEMU.
+      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          push: true
+          platforms: linux/amd64,linux/arm64
+          tags: ghcr.io/davidgibbons/donetick:${{ steps.version.outputs.version }}
+          build-args: |
+            VERSION=${{ steps.version.outputs.version }}
+            COMMIT=${{ steps.version.outputs.commit }}
