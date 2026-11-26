@@ -135,6 +135,10 @@ func (known tokens) GetUserByToken(_ context.Context, token string) (*uModel.Use
 	return &uModel.UserDetails{User: uModel.User{ID: id}}, nil
 }
 
+func (known tokens) FindByEmail(context.Context, string) (*uModel.UserDetails, error) {
+	return nil, errors.New("record not found")
+}
+
 // reply is the HTTP response to a request sent to /mcp.
 type reply struct {
 	status int

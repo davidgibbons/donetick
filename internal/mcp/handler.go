@@ -1,9 +1,10 @@
 // Package mcp serves Donetick's built-in Model Context Protocol endpoint.
 //
-// AI assistants connect to /mcp with a Donetick API token and get a set of
+// AI assistants connect to /mcp with a Donetick API token, or with an access
+// token from an OpenID Connect provider when mcp.oauth is set, and get a set of
 // tools for working with chores, labels, projects, filters and things. Each
 // tool is a thin wrapper over the HTTP API (/api/v1): a call is replayed
-// against the API inside the process, as the owner of the token. Access
+// against the API inside the process, as the user the token belongs to. Access
 // checks, validation, webhooks and notifications are therefore the API's own,
 // and there is no second copy of that logic to keep in sync.
 //
@@ -20,24 +21,30 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"donetick.com/core/config"
 	uModel "donetick.com/core/internal/user/model"
 	uRepo "donetick.com/core/internal/user/repo"
 	"donetick.com/core/internal/utils"
 	"donetick.com/core/logging"
+	jwt "github.com/appleboy/gin-jwt/v2"
 	"github.com/gin-gonic/gin"
 	limiter "github.com/ulule/limiter/v3"
 )
 
 const (
 	apiTokenHeader = "secretkey"
+	authHeaderKey  = "mcp_auth_header"
 	tokenKey       = "mcp_api_token"
 	userIDKey      = "mcp_user_id"
 
 	// maxRequestBytes bounds a JSON-RPC message. Tool calls carry a handful of
 	// short fields, so this is generous.
 	maxRequestBytes = 1 << 20
+
+	// resourceMetadataPath is where RFC 9728 puts the metadata for /mcp.
+	resourceMetadataPath = "/.well-known/oauth-protected-resource/mcp"
 
 	// cacheTTLMs tells clients how long the tool list stays fresh. It only
 	// changes when the server is upgraded.
@@ -50,6 +57,13 @@ const (
 
 type tokenLookup interface {
 	GetUserByToken(ctx context.Context, token string) (*uModel.UserDetails, error)
+	FindByEmail(ctx context.Context, email string) (*uModel.UserDetails, error)
+}
+
+// sessionIssuer mints the API's own session JWT, which tool calls carry for a
+// user who authenticated with an OAuth access token.
+type sessionIssuer interface {
+	TokenGenerator(data interface{}) (string, time.Time, error)
 }
 
 // Handler serves the MCP endpoint. It holds the engine the rest of the API is
@@ -58,10 +72,31 @@ type Handler struct {
 	users      tokenLookup
 	api        *gin.Engine
 	serverInfo map[string]any
+
+	// OAuth access tokens; both nil unless mcp.oauth is set.
+	oauth    *oauthTokens
+	sessions sessionIssuer
+	// resourceMetadata is the URL of this server's OAuth protected resource
+	// metadata (RFC 9728), sent to unauthenticated clients.
+	resourceMetadata string
 }
 
-func NewHandler(cfg *config.Config, userRepo *uRepo.UserRepository, engine *gin.Engine) *Handler {
-	return newHandler(cfg, userRepo, engine)
+func NewHandler(cfg *config.Config, userRepo *uRepo.UserRepository, engine *gin.Engine, jwtAuth *jwt.GinJWTMiddleware) (*Handler, error) {
+	h := newHandler(cfg, userRepo, engine)
+	oauth, err := newOAuthTokens(cfg)
+	if err != nil {
+		return nil, err
+	}
+	if oauth != nil {
+		h.enableOAuth(cfg, oauth, jwtAuth)
+	}
+	return h, nil
+}
+
+func (h *Handler) enableOAuth(cfg *config.Config, oauth *oauthTokens, sessions sessionIssuer) {
+	h.oauth = oauth
+	h.sessions = sessions
+	h.resourceMetadata = strings.TrimSuffix(cfg.Server.PublicHost, "/") + resourceMetadataPath
 }
 
 func newHandler(cfg *config.Config, users tokenLookup, engine *gin.Engine) *Handler {
@@ -82,7 +117,8 @@ func newHandler(cfg *config.Config, users tokenLookup, engine *gin.Engine) *Hand
 
 // authenticate accepts a Donetick API token in the secretkey header used by
 // the rest of the API, or as a bearer token, which is what most MCP clients
-// know how to send.
+// know how to send. With mcp.oauth set, a bearer token that is not an API
+// token is checked as an access token from the configured provider.
 func (h *Handler) authenticate(c *gin.Context) {
 	token := c.GetHeader(apiTokenHeader)
 	if token == "" {
@@ -91,26 +127,67 @@ func (h *Handler) authenticate(c *gin.Context) {
 		}
 	}
 	if token == "" {
-		unauthorized(c, "API token required")
+		h.unauthorized(c, "API token required")
 		return
 	}
 	user, err := h.users.GetUserByToken(c.Request.Context(), token)
+	if err == nil {
+		c.Set(authHeaderKey, apiTokenHeader)
+		c.Set(tokenKey, token)
+	} else if h.oauth != nil {
+		user, err = h.oauthUser(c, token)
+	}
 	if err != nil {
-		unauthorized(c, "Invalid API token")
+		h.unauthorized(c, "Invalid token")
 		return
 	}
 	if user.Disabled {
-		unauthorized(c, "User account is disabled")
+		h.unauthorized(c, "User account is disabled")
 		return
 	}
-	c.Set(tokenKey, token)
 	c.Set(userIDKey, user.ID)
 	c.Next()
 }
 
-func unauthorized(c *gin.Context, reason string) {
-	c.Header("WWW-Authenticate", `Bearer realm="donetick"`)
+// oauthUser maps an OAuth access token to the Donetick account with the same
+// email, the match OAuth sign-in makes. It never creates an account: the
+// user must have signed in to Donetick once.
+func (h *Handler) oauthUser(c *gin.Context, token string) (*uModel.UserDetails, error) {
+	email, err := h.oauth.email(c.Request.Context(), token)
+	if err != nil {
+		logging.FromContext(c).Debugw("mcp: OAuth access token refused", "err", err)
+		return nil, err
+	}
+	user, err := h.users.FindByEmail(c.Request.Context(), email)
+	if err != nil {
+		return nil, err
+	}
+	session, _, err := h.sessions.TokenGenerator(user)
+	if err != nil {
+		return nil, err
+	}
+	c.Set(authHeaderKey, "Authorization")
+	c.Set(tokenKey, "Bearer "+session)
+	return user, nil
+}
+
+func (h *Handler) unauthorized(c *gin.Context, reason string) {
+	challenge := `Bearer realm="donetick"`
+	if h.resourceMetadata != "" {
+		challenge += `, resource_metadata="` + h.resourceMetadata + `"`
+	}
+	c.Header("WWW-Authenticate", challenge)
 	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": reason})
+}
+
+// protectedResource serves the OAuth protected resource metadata (RFC 9728)
+// that tells an MCP client which provider issues tokens for /mcp.
+func (h *Handler) protectedResource(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"resource":                 strings.TrimSuffix(h.resourceMetadata, resourceMetadataPath) + "/mcp",
+		"authorization_servers":    []string{h.oauth.issuer},
+		"bearer_methods_supported": []string{"header"},
+	})
 }
 
 func (h *Handler) handlePost(c *gin.Context) {
@@ -359,7 +436,7 @@ func (h *Handler) callAPI(c *gin.Context, call apiCall) (response apiResponse, e
 	if err != nil {
 		return apiResponse{}, &internalError{err}
 	}
-	request.Header.Set(apiTokenHeader, c.GetString(tokenKey))
+	request.Header.Set(c.GetString(authHeaderKey), c.GetString(tokenKey))
 	if payload != nil {
 		request.Header.Set("Content-Type", "application/json")
 	}
@@ -400,6 +477,9 @@ func (r *responseRecorder) Write(p []byte) (int, error) { return r.body.Write(p)
 func Routes(cfg *config.Config, r *gin.Engine, h *Handler, limiter *limiter.Limiter) {
 	if !cfg.MCP.Enabled {
 		return
+	}
+	if h.oauth != nil {
+		r.GET(resourceMetadataPath, h.protectedResource)
 	}
 	endpoint := r.Group("mcp")
 	endpoint.Use(utils.RateLimitMiddleware(limiter), h.authenticate)

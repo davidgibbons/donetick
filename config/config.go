@@ -215,7 +215,19 @@ type BridgeConfig struct {
 // assistants work with chores, labels, projects, filters and things through
 // the /mcp endpoint using a Donetick API token. It is off unless enabled.
 type MCPConfig struct {
-	Enabled bool `mapstructure:"enabled" yaml:"enabled"`
+	Enabled bool           `mapstructure:"enabled" yaml:"enabled"`
+	OAuth   MCPOAuthConfig `mapstructure:"oauth" yaml:"oauth"`
+}
+
+// MCPOAuthConfig lets /mcp accept access tokens issued by an OpenID Connect
+// provider, alongside Donetick API tokens. A token must be a JWT signed by the
+// issuer and addressed to the audience; its email claim picks the user.
+type MCPOAuthConfig struct {
+	// Issuer is the provider's issuer URL. Empty turns the feature off.
+	Issuer string `mapstructure:"issuer" yaml:"issuer"`
+	// Audience the token's aud claim must contain. Defaults to
+	// oauth2.client_id, the client Donetick signs users in with.
+	Audience string `mapstructure:"audience" yaml:"audience"`
 }
 
 type EmailConfig struct {

@@ -271,6 +271,24 @@ claude mcp add --transport http donetick https://<your-donetick-host>/mcp --head
 
 The token can also be sent in the `secretkey` header, as with the rest of the API.
 
+### Signing in with your OpenID Connect provider
+
+Instead of an API token, `/mcp` can accept access tokens from the OpenID Connect provider you sign in to Donetick with, so each person acts as themselves without creating a token:
+
+```yaml
+mcp:
+  enabled: true
+  oauth:
+    issuer: https://<your-provider>/  # the provider's issuer URL
+    audience: ""                      # optional; defaults to oauth2.client_id
+```
+
+- The access token must be a JWT signed by the issuer, unexpired, with the audience in its `aud` claim. Providers that issue opaque access tokens are not supported.
+- The token's `email` claim picks the Donetick account, the same match OAuth sign-in makes. The person must have signed in to Donetick once; `/mcp` never creates accounts.
+- Unauthenticated requests get a `WWW-Authenticate` header pointing at `/.well-known/oauth-protected-resource/mcp` ([RFC 9728](https://www.rfc-editor.org/rfc/rfc9728)), which names the issuer. MCP clients that support OAuth discover the provider from it. Your provider must let those clients obtain a token: register them as a client, or turn on dynamic client registration if it supports it.
+- Set `server.public_host` to the URL people reach Donetick at, since the metadata is built from it.
+- API tokens keep working alongside OAuth.
+
 ### Tools
 
 | Area | Tools |

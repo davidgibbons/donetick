@@ -126,3 +126,7 @@ bridge:
 # API token.
 mcp:
   enabled: false
+  # Also accept access tokens from your OpenID Connect provider (optional).
+  # oauth:
+  #   issuer: "https://your-provider/"
+  #   audience: "" # defaults to oauth2.client_id
